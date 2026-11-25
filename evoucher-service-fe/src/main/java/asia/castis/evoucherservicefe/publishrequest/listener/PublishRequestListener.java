@@ -21,6 +21,8 @@ import java.util.Date;
 @Slf4j
 @RequiredArgsConstructor
 public class PublishRequestListener {
+    public static final String RETRY_COUNT_HEADER = "x-retry-count";
+
     private final PublishRequestService publishRequestService;
 
     @RabbitListener(
@@ -32,8 +34,24 @@ public class PublishRequestListener {
     )
     public void receivedMessage(@Payload Message<RequestFromBE> message)
             throws CreateMessageException, InvalidException, NotFoundException, IOException, RetryJobException, DecryptException, SendMessageToQueueException {
-        log.info("=============== Received Publish From RabbitMQ ===============");
+        int retryCount = extractRetryCount(message);
+        log.info("=============== Received Publish From RabbitMQ (retryCount={}) ===============", retryCount);
         log.info("JSON={}", JsonMapper.safeWriteValueAsString(message.getPayload()));
-        publishRequestService.incomingPublishHandling(message.getPayload(), new Date());
+        publishRequestService.incomingPublishHandling(message.getPayload(), new Date(), retryCount);
+    }
+
+    private int extractRetryCount(Message<RequestFromBE> message) {
+        Object header = message.getHeaders().get(RETRY_COUNT_HEADER);
+        if (header instanceof Number) {
+            return ((Number) header).intValue();
+        }
+        if (header instanceof String) {
+            try {
+                return Integer.parseInt((String) header);
+            } catch (NumberFormatException ignored) {
+                return 0;
+            }
+        }
+        return 0;
     }
 }

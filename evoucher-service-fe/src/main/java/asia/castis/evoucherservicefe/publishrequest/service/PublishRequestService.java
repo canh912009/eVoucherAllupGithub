@@ -10,4 +10,9 @@ public interface PublishRequestService {
 
     void incomingPublishHandling(RequestFromBE incomingPublish, Date startProcessingTime)
             throws RetryJobException, InvalidException, CreateMessageException, DecryptException, NotFoundException, IOException, SendMessageToQueueException;
+
+    default void incomingPublishHandling(RequestFromBE incomingPublish, Date startProcessingTime, int retryCount)
+            throws RetryJobException, InvalidException, CreateMessageException, DecryptException, NotFoundException, IOException, SendMessageToQueueException {
+        incomingPublishHandling(incomingPublish, startProcessingTime);
+    }
 }

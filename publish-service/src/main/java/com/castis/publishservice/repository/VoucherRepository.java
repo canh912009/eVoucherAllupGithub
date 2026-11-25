@@ -15,4 +15,5 @@ public interface VoucherRepository extends JpaRepository<Voucher, String>, JpaSp
     @Query(value = "select publish_dtl_id from tb_voucher where ev =?1", nativeQuery = true)
     Long getDetailIdByVoucherId(String voucherId);
     List<Voucher> findAllByIdIn(Collection<String> ids);
+    List<Voucher> findAllByPublishId(long publishId);
 }

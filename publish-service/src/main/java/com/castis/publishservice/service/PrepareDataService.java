@@ -63,6 +63,7 @@ public class PrepareDataService {
     private final UserService userService;
 
     private final LockingService lockingService;
+    private final OutboxService outboxService;
     private static final VoucherMapper VOUCHER_MAPPER = VoucherMapper.INSTANCE;
 
     @Value("${message.transfer.template-id}")
@@ -104,12 +105,6 @@ public class PrepareDataService {
                 throw new ServerRuntimeException(message);
             }
 
-            if (!extPins.isEmpty()) {
-                extPins.forEach(o -> o.setStatus(ExtPinStatus.USED));
-                log.info("Update ext pins status to USED={}", extPins);
-                extPinService.updateExtPins(extPins);
-            }
-
             log.info("Create vouchers successfully={}", Utils.toJson(createVoucherResponse.getData()));
             List<VoucherRequest> voucherRequests = voucherService.getVoucherRequestByVoucherId(createVoucherResponse.getData());
             if (publishDTO.getGood().getSystem() == SystemType.CHOICE) {
@@ -124,33 +119,17 @@ public class PrepareDataService {
 
             publishRequest.setPublishDetails(detailRequest);
             publishRequest.setType(GenerateMessageType.NORMAL);
-            log.info("Update publish detail, publishDetailIds={}, status->{}",
-                    detailList.stream().map(PublishDetailDTO::getPublishDtlId).collect(Collectors.toList()), PublishDetailStatus.END_PUB);
-            detailList.forEach(o -> o.setPublishStatusCd(PublishDetailStatus.END_PUB));
-
-            //change status to end publish
-            detailService.saveAll(detailList);
-            //send to rabbit mq
-            log.info("Send voucher info to queue");
-            rabbitMQProducer.publishEvoucher(publishRequest);
-            log.info("Finish creating and publishing voucher for publishId={}", publishDTO.getId());
+            log.info("Atomically committing ExtPins, PublishDetails, Publish status, and Outbox event for publishId={}",
+                    publishDTO.getId());
+            outboxService.commitPublishAndEnqueueOutbox(publishDTO.getId(), extPins, detailList, publishRequest);
+            log.info("Finish creating voucher and enqueueing outbox for publishId={}", publishDTO.getId());
         } catch (RuntimeException e) {
             log.error(e.getMessage(), e);
-            log.info("Update publish detail status to :{}", PublishDetailStatus.FAIL_PUB);
-            detailList.forEach(o -> o.setPublishStatusCd(PublishDetailStatus.FAIL_PUB));
-            //change status to end publish
-            detailService.saveAll(detailList);
-            //change ext pin to AVAILABLE STATUS
-            log.info("Change ext pin to AVAILABLE status");
-            extPins.forEach(o -> o.setStatus(ExtPinStatus.AVAILABLE));
-            extPinService.updateExtPins(extPins);
-
-            if (Objects.nonNull(createVoucherResponse)
-                    && Objects.nonNull(createVoucherResponse.getData())) {
-                log.error("Revert voucher={}", createVoucherResponse.getData());
-                //revert voucher
-                beServiceClient.revertVoucher(createVoucherResponse.getData());
-            }
+            List<String> createdEvs = (Objects.nonNull(createVoucherResponse) && Objects.nonNull(createVoucherResponse.getData()))
+                    ? createVoucherResponse.getData()
+                    : Collections.emptyList();
+            log.info("Compensating publish failure for publishId={}, createdEvsCount={}", publishDTO.getId(), createdEvs.size());
+            outboxService.compensatePublishFailure(publishDTO.getId(), extPins, detailList, createdEvs);
             throw e;
         } finally {
             // mark pin as processed

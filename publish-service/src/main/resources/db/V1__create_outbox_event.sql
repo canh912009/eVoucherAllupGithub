@@ -1,0 +1,15 @@
+CREATE TABLE IF NOT EXISTS TB_OUTBOX_EVENT (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    aggregate_id VARCHAR(64) NOT NULL COMMENT 'publishId',
+    event_type VARCHAR(50) NOT NULL COMMENT 'PUBLISH_VOUCHER | REVERT_VOUCHER',
+    payload LONGTEXT NOT NULL COMMENT 'JSON payload (PublishQueueRequest or List<String> evs)',
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDING' COMMENT 'PENDING | SENT | FAILED',
+    retry_count INT NOT NULL DEFAULT 0,
+    max_retry INT NOT NULL DEFAULT 5,
+    next_retry_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_error TEXT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_outbox_poll (status, next_retry_at),
+    INDEX idx_outbox_aggregate (aggregate_id, event_type)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

@@ -14,6 +14,9 @@ import asia.castis.evoucherservicefe.common.model.VoucherModel;
 import asia.castis.evoucherservicefe.common.model.publish.PublishDetailModel;
 import asia.castis.evoucherservicefe.common.model.publish.PublishModel;
 import asia.castis.evoucherservicefe.common.service.EsPublishService;
+import asia.castis.evoucherservicefe.common.service.RedisDedupService;
+import asia.castis.evoucherservicefe.publishrequest.listener.PublishRequestListener;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import asia.castis.evoucherservicefe.common.utils.CryptoUtils;
 import asia.castis.evoucherservicefe.common.utils.DateUtils;
 import asia.castis.evoucherservicefe.common.utils.ValidateResult;
@@ -54,6 +57,17 @@ public class PublishRequestServiceImpl implements PublishRequestService {
     @Value("${email.template}")
     public String emailTemplate;
 
+    @Value("${rabbitmq.in.retry.exchange.publish:direct_exchange.retry}")
+    private String inPublishRetryExchange;
+
+    @Value("${rabbitmq.in.retry.routingKey.publish:publish_voucher.retry}")
+    private String inPublishRetryRoutingKey;
+
+    @Value("${rabbitmq.in.retry.max-attempts:3}")
+    private int maxPublishRetryAttempts;
+
+    private static final long[] RETRY_DELAYS_MS = new long[]{5_000L, 30_000L, 120_000L};
+
     private final VoucherService voucherService;
     private final EsPublishService esPublishService;
     private final MessageService smsMessageService;
@@ -62,9 +76,16 @@ public class PublishRequestServiceImpl implements PublishRequestService {
     private final PublishValidator validator;
     private final EmailService emailService;
     private final MessageResultService messageResultService;
+    private final RedisDedupService redisDedupService;
+    private final RabbitTemplate rabbitTemplate;
 
     @Override
     public void incomingPublishHandling(RequestFromBE incomingPublish, Date startProcessingTime) {
+        incomingPublishHandling(incomingPublish, startProcessingTime, 0);
+    }
+
+    @Override
+    public void incomingPublishHandling(RequestFromBE incomingPublish, Date startProcessingTime, int retryCount) {
         if (Objects.isNull(incomingPublish) || Objects.isNull(incomingPublish.getId())) {
             log.error("Null publish data received, can not process any further");
             return;
@@ -87,7 +108,7 @@ public class PublishRequestServiceImpl implements PublishRequestService {
         }
 
         if (EnumSet.of(EnumPublishType.NORMAL, EnumPublishType.RESEND).contains(publishModelFromQueue.getType())) {
-            publishVoucherNormally(incomingPublish, publishModelFromQueue, parsedVouchers, startProcessingTime);
+            publishVoucherNormally(incomingPublish, publishModelFromQueue, parsedVouchers, startProcessingTime, retryCount);
         } else if (publishModelFromQueue.getType() == EnumPublishType.TRANSFER) {
             transferVoucher(incomingPublish, publishModelFromQueue, parsedVouchers, startProcessingTime);
         }
@@ -140,8 +161,10 @@ public class PublishRequestServiceImpl implements PublishRequestService {
     private void publishVoucherNormally(RequestFromBE incomingPublish,
                                         PublishModel publishModelFromQueue,
                                         List<VoucherModel> parsedVouchers,
-                                        Date startProcessingTime) {
-        log.info("Start handling normal publish={}", incomingPublish.getId());
+                                        Date startProcessingTime,
+                                        int retryCount) {
+        log.info("Start handling normal publish={}, retryCount={}", incomingPublish.getId(), retryCount);
+        boolean dedupAcquired = false;
         try {
             PublishModel processingPublishModel = savePublishModel(publishModelFromQueue);
             voucherService.saveVouchers(parsedVouchers);
@@ -165,29 +188,67 @@ public class PublishRequestServiceImpl implements PublishRequestService {
 
                 messageResultService.sendEndGenResult(incomingPublish, parsedVouchers, startProcessingTime,
                         publishMessageMap, processingPublishModel);
-                // 4. Send message to Push Agent
-                RequestToPushAgent requestToPushAgent = makeRequestToPushAgentObj(incomingPublish, new ArrayList<>(publishMessageMap.values()));
-                sendToPushAgent(requestToPushAgent);
+                // 4. Send message to Push Agent (guarded by Redis idempotency key)
+                if (redisDedupService.tryAcquirePublishKey(incomingPublish.getId())) {
+                    dedupAcquired = true;
+                    RequestToPushAgent requestToPushAgent = makeRequestToPushAgentObj(incomingPublish, new ArrayList<>(publishMessageMap.values()));
+                    sendToPushAgent(requestToPushAgent);
+                } else {
+                    log.warn("Skipping duplicate push-agent send for publishId={}", incomingPublish.getId());
+                }
             } else if (EnumMessageType.EMAIL.equals(requestMsgType)) {
-                Map<VoucherModel, String> emailSendingResult = sendMail(parsedVouchers);
-                updateSendMailStatus(processingPublishModel, emailSendingResult);
-                messageResultService.sendEmailResult(incomingPublish, emailSendingResult, startProcessingTime);
+                if (redisDedupService.tryAcquirePublishKey(incomingPublish.getId())) {
+                    dedupAcquired = true;
+                    Map<VoucherModel, String> emailSendingResult = sendMail(parsedVouchers);
+                    updateSendMailStatus(processingPublishModel, emailSendingResult);
+                    messageResultService.sendEmailResult(incomingPublish, emailSendingResult, startProcessingTime);
+                } else {
+                    log.warn("Skipping duplicate email send for publishId={}", incomingPublish.getId());
+                }
             } else {
                 throw new InvalidException("Invalid SMS Type " + incomingPublish.getSmsType());
             }
             log.info("Finish handling normal publish={}", incomingPublish.getId());
         } catch (Exception e) {
-            log.error("Handle normal voucher exception", e);
-            messageResultService.sendAllFailMessages(incomingPublish, startProcessingTime);
-            log.info("Start rolling back for publishId={} and related vouchers", incomingPublish.getId());
-            try {
-                esPublishService.delete(incomingPublish.getId());
-                Set<String> tobeDeleteVouchers = incomingPublish.getPublishDetails().stream().map(detail -> detail.getVoucher().getId()).collect(Collectors.toSet());
-                voucherService.delete(tobeDeleteVouchers);
-            } catch (Exception ex) {
-                log.error("Exception while rolling back", ex);
+            log.error("Handle normal voucher exception (publishId={}, retryCount={})", incomingPublish.getId(), retryCount, e);
+            if (dedupAcquired) {
+                redisDedupService.releasePublishKey(incomingPublish.getId());
+            }
+            rollbackEsRecords(incomingPublish);
+
+            boolean isPermanentError = (e instanceof InvalidException) || (e instanceof ParseRequestException);
+            if (!isPermanentError && retryCount < maxPublishRetryAttempts) {
+                schedulePublishRetry(incomingPublish, retryCount + 1);
+            } else {
+                log.error("Exhausted retries or permanent error for publishId={} -> sending FAIL_GENERATING for closed-loop Saga revert",
+                        incomingPublish.getId());
+                messageResultService.sendAllFailMessages(incomingPublish, startProcessingTime);
             }
         }
+    }
+
+    private void rollbackEsRecords(RequestFromBE incomingPublish) {
+        log.info("Start rolling back ES records for publishId={} and related vouchers", incomingPublish.getId());
+        try {
+            esPublishService.delete(incomingPublish.getId());
+            Set<String> tobeDeleteVouchers = incomingPublish.getPublishDetails().stream()
+                    .map(detail -> detail.getVoucher().getId())
+                    .collect(Collectors.toSet());
+            voucherService.delete(tobeDeleteVouchers);
+        } catch (Exception ex) {
+            log.error("Exception while rolling back ES records", ex);
+        }
+    }
+
+    private void schedulePublishRetry(RequestFromBE incomingPublish, int nextRetryCount) {
+        long delayMs = RETRY_DELAYS_MS[Math.min(nextRetryCount - 1, RETRY_DELAYS_MS.length - 1)];
+        log.warn("Scheduling DLX retry for publishId={}, nextRetryCount={}/{}, delayMs={}",
+                incomingPublish.getId(), nextRetryCount, maxPublishRetryAttempts, delayMs);
+        rabbitTemplate.convertAndSend(inPublishRetryExchange, inPublishRetryRoutingKey, incomingPublish, msg -> {
+            msg.getMessageProperties().setExpiration(String.valueOf(delayMs));
+            msg.getMessageProperties().setHeader(PublishRequestListener.RETRY_COUNT_HEADER, nextRetryCount);
+            return msg;
+        });
     }
 
     private Map<VoucherModel, String> sendMail(List<VoucherModel> vouchers) throws NotFoundException {

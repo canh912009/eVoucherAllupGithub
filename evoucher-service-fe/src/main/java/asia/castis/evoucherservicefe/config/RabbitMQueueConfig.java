@@ -38,6 +38,12 @@ public class RabbitMQueueConfig {
     private String inPublishRoutingKey;
     @Value("${rabbitmq.in.durable.publish}")
     private boolean inPublishDurable;
+    @Value("${rabbitmq.in.retry.exchange.publish:direct_exchange.retry}")
+    private String inPublishRetryExchange;
+    @Value("${rabbitmq.in.retry.queue.publish:PUBLISH_VOUCHER.RETRY}")
+    private String inPublishRetryQueue;
+    @Value("${rabbitmq.in.retry.routingKey.publish:publish_voucher.retry}")
+    private String inPublishRetryRoutingKey;
     @Value("${rabbitmq.out.exchange.publish}")
     private String outPublishExchange;
     @Value("${rabbitmq.out.queue.publish}")
@@ -161,6 +167,27 @@ public class RabbitMQueueConfig {
                 bind(inPublishQueue())
                 .to(inPublishExchange())
                 .with(inPublishRoutingKey);
+    }
+
+    @Bean
+    public Queue inPublishRetryQueue() {
+        java.util.Map<String, Object> args = new java.util.HashMap<>();
+        args.put("x-dead-letter-exchange", inPublishExchange);
+        args.put("x-dead-letter-routing-key", inPublishRoutingKey);
+        return new Queue(inPublishRetryQueue, inPublishDurable, false, false, args);
+    }
+
+    @Bean
+    public DirectExchange inPublishRetryExchange() {
+        return new DirectExchange(inPublishRetryExchange);
+    }
+
+    @Bean
+    public Binding inPublishRetryBinding() {
+        return BindingBuilder.
+                bind(inPublishRetryQueue())
+                .to(inPublishRetryExchange())
+                .with(inPublishRetryRoutingKey);
     }
 
     @Bean

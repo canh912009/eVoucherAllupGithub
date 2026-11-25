@@ -9,6 +9,8 @@ import asia.castis.evoucherservicefe.common.enums.*;
 import asia.castis.evoucherservicefe.common.model.VoucherModel;
 import asia.castis.evoucherservicefe.common.model.publish.*;
 import asia.castis.evoucherservicefe.common.service.EsPublishService;
+import asia.castis.evoucherservicefe.common.service.RedisDedupService;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import asia.castis.evoucherservicefe.common.utils.ValidateResult;
 import asia.castis.evoucherservicefe.exceptions.*;
 import asia.castis.evoucherservicefe.publishrequest.sender.PublishRequestSender;
@@ -58,10 +60,15 @@ public class PublishRequestServiceImplTest {
     EmailService emailService;
     @Mock
     MessageResultService messageResultService;
+    @Mock
+    RedisDedupService redisDedupService;
+    @Mock
+    RabbitTemplate rabbitTemplate;
 
     @BeforeEach
     void setup() {
         MockitoAnnotations.openMocks(this);
+        lenient().when(redisDedupService.tryAcquirePublishKey(any())).thenReturn(true);
         // initialize the instance of PublishRequestServiceImpl and inject the mocks automatically
         this.publishRequestServiceImpl = new PublishRequestServiceImpl(
                 voucherService,
@@ -71,7 +78,9 @@ public class PublishRequestServiceImplTest {
                 modelMapper,
                 validator,
                 emailService,
-                messageResultService
+                messageResultService,
+                redisDedupService,
+                rabbitTemplate
         );
     }
 

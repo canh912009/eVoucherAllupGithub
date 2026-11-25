@@ -167,20 +167,32 @@ public class EVoucherServiceImpl implements EVoucherService {
     @Override
     @Transactional
     public void revertListVoucher(List<String> evs) {
+        if (CollectionUtils.isEmpty(evs)) {
+            log.warn("Revert list voucher called with empty evs, skipping (idempotent)");
+            return;
+        }
         // delete list voucher
         log.info("Find list eVoucher");
         List<EVoucher> eVoucherList = eVoucherRepository.findAllByEVIn(evs);
         log.info("List EVoucher found size: {} and data: {}", eVoucherList.size(), Constant.gson.toJson(eVoucherList));
         if (eVoucherList.isEmpty()) {
-            throw new CustomCodeException(MessageUtils.getMessage("evoucher.voucher.not.found"),
-                    HttpStatus.BAD_REQUEST);
+            log.warn("Vouchers {} already reverted or not found, skipping (idempotent)", evs);
+            return;
         }
 
-        // delete list short URL link
+        // delete list short URL link (best-effort so already-deleted links do not fail DB revert)
         List<String> shortUrlLinkList = eVoucherList.stream()
-                .map(EVoucher::getShortLink).collect(Collectors.toList());
-        log.info("Delete list url shortLink");
-        deleteListUrlShortLink(shortUrlLinkList);
+                .map(EVoucher::getShortLink)
+                .filter(StringUtils::isNotBlank)
+                .collect(Collectors.toList());
+        if (!shortUrlLinkList.isEmpty()) {
+            try {
+                log.info("Delete list url shortLink");
+                deleteListUrlShortLink(shortUrlLinkList);
+            } catch (Exception e) {
+                log.warn("Failed to delete some shortLinks during idempotent revert (continuing DB cleanup): {}", e.getMessage());
+            }
+        }
 
         // delete settlement log
         log.info("Delete list settlement log");

@@ -47,6 +47,7 @@ public class VoucherServiceImpl implements VoucherService {
     private final PublishDetailRepository publishDetailRepository;
     private final VoucherResendHistoryRepository voucherResendHistoryRepository;
     private final MessageTemplateRepository messageTemplateRepository;
+    private final OutboxService outboxService;
     private static final VoucherMapper mapper = VoucherMapper.INSTANCE;
 
     @Value("${message.transfer.template-id}")
@@ -112,6 +113,11 @@ public class VoucherServiceImpl implements VoucherService {
             });
             log.info("Update status for publish detail={}", details);
             detailService.saveAll(details);
+
+            if (PublishStatus.FAIL_GENERATING.equals(status.getPublishStatus())) {
+                log.warn("Received FAIL_GENERATING for publishId={} -> triggering closed-loop Saga compensation", status.getPublishId());
+                outboxService.handleGenerateFailureCompensation(status.getPublishId());
+            }
         } catch (RuntimeException e) {
             log.error(e.getMessage(), e);
             //todo: save to log table
