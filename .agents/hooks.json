@@ -1,0 +1,27 @@
+{
+  "protect-prod-and-dangerous-cmd": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\hooks\\guard-prod.ps1",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "require-verify-before-stop": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\hooks\\verify-before-stop.ps1",
+        "timeout": 15
+      }
+    ]
+  }
+}
